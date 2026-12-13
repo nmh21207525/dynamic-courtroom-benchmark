@@ -1,0 +1,24 @@
+# Only the review tree is intended for Git.
+/*
+!/.gitattributes
+!/.gitignore
+!/README.md
+!/review.py
+!/offline_worker.py
+!/27案代码索引.csv
+!/catalog.json
+!/SHA256SUMS
+!/cases/
+**/__pycache__/
+*.pyc
+*.zip
+*.log
+*.jsonl
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+**/.venv/
+/work/

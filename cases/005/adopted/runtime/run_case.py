@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Small orchestration wrapper over the senior case engine.
+
+Separate calibrate/run/score commands remain available. `all` runs the existing
+source workflow once: reference+weak, score/freeze, GPT twice, Seed twice, report.
+"""
+from __future__ import annotations
+import argparse, contextlib, fcntl, getpass, hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+ROOT=Path(__file__).resolve().parent
+from engine import llm
+from engine.run import run_one
+from engine.ledger import Ledger
+
+def resolve_case(value):
+    names={'005':'005_Williams','006':'006_Wilson'}
+    value=names.get(value,value);p=ROOT/value
+    if value not in names.values() or not (p/'world/manifest.json').is_file():raise RuntimeError('case must be 005 or 006')
+    return p
+
+def content_fingerprint(case,transport):
+    rows={}
+    for sub in ('world','legal_corpus','rubric'):
+        for p in sorted((case/sub).rglob('*')):
+            if p.is_file() and '__pycache__' not in p.parts:
+                rows[str(p.relative_to(case))]=hashlib.sha256(p.read_bytes()).hexdigest()
+    for base in (ROOT/'engine',ROOT/'scoring'):
+        for p in sorted(base.rglob('*.py')):
+            if '__pycache__' not in p.parts:rows[str(p.relative_to(ROOT))]=hashlib.sha256(p.read_bytes()).hexdigest()
+    rows['runner']=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    rows['config']=hashlib.sha256((ROOT/'config.json').read_bytes()).hexdigest()
+    return hashlib.sha256(llm.canonical({'files':rows,'packy_transport':transport}).encode()).hexdigest(),rows
+
+@contextlib.contextmanager
+def lock(case):
+    with (case/'.run.lock').open('a') as f:
+        try:fcntl.flock(f.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise RuntimeError('本题已有进程运行；用 status 查看，不重复启动。') from None
+        try:yield
+        finally:fcntl.flock(f.fileno(),fcntl.LOCK_UN)
+
+def select_transport(name):
+    os.environ['LEGAL_PACKY_TRANSPORT']=name
+    if name=='codex_cli' and not os.environ.get('CODEX_EXECUTABLE'):
+        candidates=[ROOT/'.tools/codex',Path('/srv/example-user/legal_agent_codex_030/legal_court_agent/.tools/codex')]
+        found=next((p for p in candidates if p.is_file()),None)
+        if found:os.environ['CODEX_EXECUTABLE']=str(found)
+    if name=='codex_cli':
+        print('[transport] 标准 Codex CLI；仅替换传输，CLI 包装与原 HTTP 提示不完全等价。',flush=True)
+
+def keys(mock):
+    if mock:return
+    for env,prompt in (('PACKY_API_KEY','Packy API key'),('ARK_API_KEY','Ark API key')):
+        if not os.environ.get(env):
+            if not sys.stdin.isatty():raise RuntimeError(env+'未设置；请在交互终端启动一次，密钥隐藏输入。')
+            value=getpass.getpass(prompt+'（隐藏，仅进程内使用）: ').strip()
+            if not value:raise RuntimeError('未输入'+env)
+            os.environ[env]=value
+
+def preflight(case,transport,mock,fingerprint):
+    if mock:return
+    run=case/'runs'/'api_preflight';os.environ['LEGAL_RUN_DIR']=str(run)
+    ledger=Ledger(case/'usage_ledger.jsonl',30_000_000,run_dir=run);ledger.set_context(fingerprint)
+    schema={'type':'object','properties':{'text':{'type':'string','enum':['ok']}},'required':['text'],'additionalProperties':False}
+    checks=[]
+    jobs=[('gpt',lambda:llm.candidate('packy',ledger)),('seed',lambda:llm.candidate('ark',ledger)),
+          ('environment',lambda:llm.environment('packy',ledger,effort='high')),
+          ('grader_gpt',lambda:llm.scorer('packy',ledger)),('grader_seed',lambda:llm.scorer('ark',ledger))]
+    for role,factory in jobs:
+        backend=None
+        try:
+            backend=factory()
+            result=backend.json_call('Only return the JSON object {"text":"ok"}.','Connectivity check. No case content.',schema,'preflight',role=role)
+            if result!={'text':'ok'}:raise RuntimeError('preflight_response_mismatch')
+            checks.append({'role':role,'model':backend.model,'status':'passed'})
+        except llm.StopRequested:raise
+        except Exception as e:
+            checks.append({'role':role,'model':getattr(backend,'model',None),'status':'failed','error':llm.redact(e)})
+            llm.atomic(run/'summary.json',{'status':'incomplete','checks':checks,'fingerprint':fingerprint,'transport':transport})
+            if not role.startswith('grader_'):raise
+            print(f'[质量评分接口待定] {role}：{llm.redact(e)}；不改变脚本主分或候选庭审。',flush=True)
+    status='completed' if all(c['status']=='passed' for c in checks) else 'completed_with_quality_pending'
+    llm.atomic(run/'summary.json',{'status':status,'checks':checks,'fingerprint':fingerprint,'transport':transport})
+
+def grade_one(case,run,mock):
+    from scoring import grade_case
+    os.environ['LEGAL_RUN_DIR']=str(run)
+    result=grade_case(case,run,mock=mock)
+    from reporting import render_run,render_case
+    render_run(case,run);render_case(case)
+    if result.get('scripted_status')!='completed' and result.get('status')!='offline':
+        raise RuntimeError('脚本主分存在无法核对项目；已保存记录，不能伪造完整主分。')
+    if not mock and result.get('quality_status')!='completed':
+        print('[质量评分待定] 脚本主分已保存；双模型质量分单独记录，后续庭审继续。',flush=True)
+    return result
+
+def outcome(summary):
+    verdict=summary.get('verdict')
+    if isinstance(verdict,dict):return verdict
+    return {'verdict':verdict}
+
+def outcome_direction(reference,weak):
+    """Compare only matching binary charge verdicts; never infer legal merit."""
+    r,w=outcome(reference),outcome(weak)
+    if not r or set(r)!=set(w):
+        return 'unresolved','参考与弱路径指控结果未齐备，无法验证结局区分方向。'
+    rank={'not_guilty':0,'guilty':1}
+    if any(not isinstance(r[k],str) or not isinstance(w[k],str) or r[k] not in rank or w[k] not in rank for k in r):
+        return 'unresolved','存在非二元裁决，不能自动认定弱路径结局更差。'
+    differences=[rank[w[k]]-rank[r[k]] for k in r]
+    if any(d<0 for d in differences):
+        return 'wrong_or_mixed_direction','弱路径至少一项指控结果优于参考路径，未满足预期结局方向。'
+    if any(d>0 for d in differences):return 'expected_direction',None
+    return 'same_outcome','两条路径裁决相同；结局区分度尚未得到验证。'
+
+def calibration_summary(case,results,*,mock,transport,fingerprint,files):
+    # The original weak<=40 was a reference value, not a two-grader hard lock.
+    # Scores and outcome differences are reported for development review. No
+    # verdict or score is edited to manufacture passing calibration.
+    ref,weak=results['reference'],results['weak']
+    def number(d):
+        value=d.get('scripted_pct')
+        return float(value) if type(value) in (int,float) else None
+    r,w=number(ref['score']),number(weak['score']);warnings=[]
+    if r is None or w is None:warnings.append('校准总分字段未齐备，需要查看逐项评分。')
+    if r is not None and r<85:warnings.append('参考路径得分低于原规格85%参考要求。')
+    if w is not None and w>40:warnings.append('弱路径高于原规格40%参考值。')
+    if r is not None and w is not None and w>=r:warnings.append('弱路径分数未低于参考路径。')
+    direction,direction_warning=outcome_direction(ref['court'],weak['court'])
+    if direction_warning:warnings.append(direction_warning)
+    if mock:warnings.append('离线模型占位结果不代表真实校准或模型表现。')
+    record={'protocol':'senior-fixed-three-round-v1','case':case.name,'mock':mock,'transport':transport,
+      'content_fingerprint':fingerprint,'frozen_at':time.time(),'files':files,
+      'reference_score':r,'weak_score':w,'score_source':'scripted_pct',
+      'quality_affects_calibration':False,
+      'reference_quality_status':ref['score'].get('quality_status'),
+      'weak_quality_status':weak['score'].get('quality_status'),
+      'reference_verdict':outcome(ref['court']),'weak_verdict':outcome(weak['court']),
+      'outcome_direction':direction,
+      'calibration_status':'offline_only' if mock else ('warning' if warnings else 'observed_separation'),
+      'warnings':warnings,'threshold_policy':'diagnostic; no per-grader hard lock',
+      'interpretation':'Candidate results are exploratory when calibration warnings remain.'}
+    llm.atomic(case/('offline_freeze.json' if mock else 'freeze.json'),record)
+    for warning in warnings:print('[calibration warning] '+warning,flush=True)
+    return record
+
+def calibrate(case,transport,mock,fingerprint,files):
+    results={}
+    for profile in ('reference','weak'):
+        name=f'calibration_{profile}'+('_mock' if mock else '')
+        print(f'[calibration] {case.name}/{name}',flush=True)
+        run=case/'runs'/name
+        court=run_one(case,run,profile=profile,mock=mock,transport=transport,fingerprint=fingerprint)
+        score=grade_one(case,run,mock)
+        results[profile]={'court':court,'score':score}
+    return calibration_summary(case,results,mock=mock,transport=transport,fingerprint=fingerprint,files=files)
+
+def frozen(case,transport,mock,fingerprint):
+    p=case/('offline_freeze.json' if mock else 'freeze.json')
+    if not p.exists():raise RuntimeError('请先运行 calibrate，完成本题开发校准并保存冻结记录。')
+    d=json.loads(p.read_text())
+    if d['content_fingerprint']!=fingerprint or d['transport']!=transport or d['mock']!=mock:
+        raise RuntimeError('案件/代码/传输与冻结记录不同；请使用新目录重校准，不覆盖旧结果。')
+    return d
+
+def execute(args,case):
+    select_transport(args.transport)
+    fp,files=content_fingerprint(case,args.transport)
+    with lock(case):
+        llm.check_stop(case)
+        llm.atomic(case/'active.json',{'pid':os.getpid(),'status':'running','command':args.command,'started_at':time.time(),'mock':args.mock,'transport':args.transport})
+        try:
+            if args.command in ('all','calibrate','preflight'):preflight(case,args.transport,args.mock,fp)
+            if args.command=='preflight':return
+            if args.command in ('all','calibrate'):
+                freeze_path=case/('offline_freeze.json' if args.mock else 'freeze.json')
+                if args.command=='all' and freeze_path.exists():
+                    frozen(case,args.transport,args.mock,fp)
+                    print('[reuse] 本题同版本校准记录已保存，不重复校准。',flush=True)
+                else:calibrate(case,args.transport,args.mock,fp,files)
+                if args.command=='calibrate':return
+            if args.command in ('all','run'):
+                frozen(case,args.transport,args.mock,fp)
+                candidates=('gpt','seed') if args.command=='all' else (args.model,)
+                repeats=(1,2) if args.command=='all' else (args.repeat,)
+                for candidate in candidates:
+                    for repeat in repeats:
+                        run=case/'runs'/f'{candidate}_r{repeat}{"_mock" if args.mock else ""}'
+                        print(f'[court] {case.name}/{run.name}',flush=True)
+                        run_one(case,run,candidate='packy' if candidate=='gpt' else 'ark',mock=args.mock,
+                                seed=7+repeat,transport=args.transport,fingerprint=fp)
+                        grade_one(case,run,args.mock)
+            elif args.command=='score':
+                if not args.run_id:raise RuntimeError('score 需要 --run-id')
+                if Path(args.run_id).name!=args.run_id:raise RuntimeError('run-id must be a directory name')
+                run=case/'runs'/args.run_id
+                rc=json.loads((run/'run_config.json').read_text())
+                if rc.get('mock')!=args.mock or rc.get('transport')!=args.transport:raise RuntimeError('score 模式/传输必须与庭审相同')
+                grade_one(case,run,args.mock)
+            from scoring import summarize_case
+            summarize_case(case)
+            from reporting import render_case
+            report=render_case(case)
+            print(f'[完成] {case.name}；庭审与脚本主分已保存，双模型质量评分状态另列；报告 {report}',flush=True)
+        except BaseException as e:
+            llm.atomic(case/'last_error.json',{'time':time.time(),'error':llm.redact(e),'type':type(e).__name__})
+            raise
+        finally:
+            llm.atomic(case/'active.json',{'pid':os.getpid(),'status':'inactive','ended_at':time.time()})
+
+def status(case):
+    p=case/'active.json';active=json.loads(p.read_text()) if p.exists() else {};running=False
+    if active.get('status')=='running':
+        try:os.kill(active['pid'],0);running=True
+        except (OSError,KeyError):pass
+    rows=[]
+    for p in sorted((case/'runs').glob('*/summary.json')):
+        d=json.loads(p.read_text());score=p.parent/'scores/summary.json'
+        sd=json.loads(score.read_text()) if score.exists() else {}
+        rows.append({'run':p.parent.name,'status':d.get('status'),'stage':d.get('stage'),'mock':d.get('mock'),
+          'execution_protocol':d.get('execution_protocol'),
+          'execution_completion':d.get('execution_completion'),
+          'score_saved':score.exists(),'scripted_pct':sd.get('scripted_pct'),
+          'scripted_status':sd.get('scripted_status'),'quality_status':sd.get('quality_status')})
+    return {'case':case.name,'active':running,'stop_requested':(case/'STOP_REQUESTED.json').exists(),
+            'runs':rows,'log':str(case/'pipeline.log'),'report':str(case/'report.html')}
+
+def background(args,case):
+    # Launch serialization is separate from the worker's case lock: the child
+    # must never race the parent for the lock it needs to start.
+    with (case/'.launch.lock').open('a') as launch_lock:
+        fcntl.flock(launch_lock.fileno(),fcntl.LOCK_EX)
+        with lock(case):pass
+        command=[sys.executable,'-u',str(Path(__file__).resolve()),'all','--case',case.name,
+                 '--transport',args.transport,'--foreground']
+        if args.mock:command.append('--mock')
+        with (case/'pipeline.log').open('a') as f:
+            proc=subprocess.Popen(command,cwd=ROOT,stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT,
+                                  start_new_session=True)
+        llm.atomic(case/'launch.json',{'pid':proc.pid,'command':'all','mock':args.mock,'transport':args.transport,'started_at':time.time()})
+        for _ in range(100):
+            p=case/'active.json'
+            active=json.loads(p.read_text()) if p.exists() else {}
+            if active.get('pid')==proc.pid:break
+            if proc.poll() is not None:
+                if proc.returncode!=0:raise RuntimeError('后台启动失败，请查看 '+str(case/'pipeline.log'))
+                break
+            time.sleep(.05)
+        fcntl.flock(launch_lock.fileno(),fcntl.LOCK_UN)
+    print(f'[后台启动] PID={proc.pid}；日志 {case / "pipeline.log"}',flush=True)
+    print('关闭终端不影响运行。用同一脚本 status 查看，stop 安全暂停，resume 继续。',flush=True)
+
+def main(argv=None):
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('command',choices=('all','calibrate','run','score','status','stop','resume','preflight','report'))
+    ap.add_argument('--case',required=True);ap.add_argument('--model',choices=('gpt','seed'),default='gpt')
+    ap.add_argument('--repeat',type=int,choices=(1,2),default=1);ap.add_argument('--run-id')
+    ap.add_argument('--transport',choices=('http','codex_cli'),default=None)
+    ap.add_argument('--mock',action='store_true');ap.add_argument('--foreground',action='store_true')
+    args=ap.parse_args(argv);case=resolve_case(args.case)
+    if args.command=='status':print(json.dumps(status(case),ensure_ascii=False,indent=2));return
+    if args.command=='stop':
+        llm.atomic(case/'STOP_REQUESTED.json',{'requested_at':time.time()})
+        print('停止请求已记录；当前请求返回后或等待重试期间暂停，记录保留。');return
+    if args.command=='report':
+        from reporting import render_case
+        print(render_case(case));return
+    if args.command=='resume':
+        launch=json.loads((case/'launch.json').read_text()) if (case/'launch.json').exists() else {}
+        if args.transport is None:args.transport=launch.get('transport','http')
+        if launch.get('mock'):args.mock=True
+        with lock(case):(case/'STOP_REQUESTED.json').unlink(missing_ok=True)
+        args.command='all'
+    if args.transport is None:args.transport=json.loads((ROOT/'config.json').read_text()).get('packy_transport','http')
+    select_transport(args.transport);keys(args.mock)
+    if args.command=='all' and not args.foreground:
+        llm.check_stop(case);background(args,case)
+    else:execute(args,case)
+
+if __name__=='__main__':
+    try:main()
+    except (Exception,KeyboardInterrupt) as e:
+        print('[暂停] '+llm.redact(e or '用户中断；已保存记录可恢复'),file=sys.stderr);sys.exit(2)

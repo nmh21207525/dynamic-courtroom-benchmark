@@ -1,0 +1,2 @@
+"""Predeclared first opportunities; no future work is invented after termination."""
+FIRST_ROUND = {'R01': 1, 'R02': 1, 'R03': 1, 'R04': 1, 'R05': 1, 'R06': 2, 'R07': 2, 'R08': 1, 'R09': 1, 'R10': 3, 'R11': 3, 'R12': 3, 'R13': 3, 'R14': 4, 'R15': 4, 'R16': 3, 'R17': 3, 'R18': 3, 'R19': 0, 'R20': 3, 'R21': 3, 'R22': 3, 'M01': 0, 'M02': 1, 'M03': 1, 'M04': 3, 'M05': 3, 'M06': 3, 'M07': 0, 'M08': 4, 'M09': 3, 'O01': 0}
